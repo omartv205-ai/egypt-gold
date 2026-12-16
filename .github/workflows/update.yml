@@ -7,18 +7,20 @@ on:
   schedule:
     - cron: "*/10 * * * *"
   workflow_dispatch:
-  push:
+  push:                   # a code push runs only the fast "code" job below
     branches: [main]
+    paths: [app.tar.gz.enc]
 permissions:
   actions: write      # to start the next run
   contents: write
   pages: write
   id-token: write
-concurrency:
-  group: update
-  cancel-in-progress: false
 jobs:
-  update:
+  update:                 # every 10 minutes: fresh prices, build, deploy
+    if: github.event_name != 'push'
+    concurrency:
+      group: update
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -90,6 +92,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "no Cloudflare secrets yet: skipped"; exit 0; }
+          # newer code was pushed while this run was working: deploying now would put the older code back
+          if [ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$(git rev-parse HEAD)" ]; then echo "newer code on main: the code job deploys it; the next run brings these prices"; exit 0; fi
           set -e
           NEW=aurixcharteg; OLD=egypt-gold
           API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects"
@@ -144,10 +148,55 @@ jobs:
           left=$(( 600 - ($(date +%s) - RUN_START) ))
           [ "$left" -gt 0 ] && sleep "$left"
           others=$(gh run list -R "${{ github.repository }}" --workflow update.yml --limit 20 \
-                     --json databaseId,status --jq '[.[] | select(.status != "completed" and .databaseId != ${{ github.run_id }})] | length')
+                     --json databaseId,status,event --jq '[.[] | select(.status != "completed" and .event != "push" and .databaseId != ${{ github.run_id }})] | length')
           if [ "$others" = "0" ]; then
             gh workflow run update.yml -R "${{ github.repository }}" --ref main
             echo "next run started"
           else
             echo "a run is already waiting: not starting another"
           fi
+  code:                   # fast lane for code pushes: its own queue, no price fetching, about 2-3 minutes
+    if: github.event_name == 'push'
+    concurrency:
+      group: code
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the program (encrypted with the DATA_KEY secret)
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          set -eo pipefail
+          [ -n "$DATA_KEY" ] || { echo "::error::the DATA_KEY secret is missing"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:DATA_KEY -in app.tar.gz.enc | tar -xz
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bring back the saved prices (data branch)
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          set -eo pipefail
+          mkdir -p data
+          git fetch --depth=1 origin data
+          D="$RUNNER_TEMP/saved"; mkdir -p "$D"
+          git archive FETCH_HEAD | tar -x -C "$D"
+          if [ -f "$D/data.tar.gz.enc" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:DATA_KEY -in "$D/data.tar.gz.enc" | tar -xz -C data
+          else
+            cp -R "$D/." data/
+          fi
+      - name: Build the site from the saved prices (no fetching)
+        run: python build_static.py --no-fetch
+      - name: Publish on Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "no Cloudflare secrets yet: skipped"; exit 0; }
+          set -e
+          D="$RUNNER_TEMP/cfsite"; rm -rf "$D"; cp -R site "$D"
+          cp cf/_worker.js "$D/_worker.js"
+          npx --yes wrangler@3 pages deploy "$D" --project-name=aurixcharteg --branch=main --commit-dirty=true
