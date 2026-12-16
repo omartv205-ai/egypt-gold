@@ -1,0 +1,150 @@
+name: update
+# Every ~10 minutes: update the prices, rebuild the site and publish it on Cloudflare Pages (behind the login).
+# The program itself is stored encrypted (app.tar.gz.enc) and so is the history ("data" branch); both open with the DATA_KEY secret.
+# GitHub runs "*/10" schedules only every 1-2 hours, so each run starts the next one itself 10 minutes after it
+# began (last step). The schedule stays as a backup that restarts the chain if it ever stops.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  actions: write      # to start the next run
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: update
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Note the start time
+        run: echo "RUN_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - name: Unpack the program (encrypted with the DATA_KEY secret)
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          set -eo pipefail
+          [ -n "$DATA_KEY" ] || { echo "::error::the DATA_KEY secret is missing"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:DATA_KEY -in app.tar.gz.enc | tar -xz
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bring back the saved history (data branch, encrypted with the DATA_KEY secret)
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          set -eo pipefail
+          mkdir -p data
+          if git ls-remote --exit-code --heads origin data >/dev/null; then
+            git fetch --depth=1 origin data
+            D="$RUNNER_TEMP/saved"; mkdir -p "$D"
+            git archive FETCH_HEAD | tar -x -C "$D"
+            if [ -f "$D/data.tar.gz.enc" ]; then
+              [ -n "$DATA_KEY" ] || { echo "::error::the history is locked but the DATA_KEY secret is missing"; exit 1; }
+              openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:DATA_KEY -in "$D/data.tar.gz.enc" | tar -xz -C data
+            else
+              cp -R "$D/." data/
+            fi
+          fi
+      - name: Update the prices and build the site
+        run: python build_static.py
+        env:
+          TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}   # spot XAU/USD; without it world gold falls back to Yahoo futures
+          TWELVEDATA_KEY_VAR: ${{ vars.TWELVEDATA_KEY }}   # in case it was saved under Variables instead of Secrets
+      - name: Save the history (data branch, encrypted, always a single commit so the repo stays small)
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          set -eo pipefail
+          rm -f data/*.log data/*.pid data/*.tmp
+          O="$RUNNER_TEMP/out"; mkdir -p "$O"
+          if [ -n "$DATA_KEY" ]; then
+            tar -czf - -C data . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:DATA_KEY -out "$O/data.tar.gz.enc"
+          else
+            echo "::warning::DATA_KEY secret missing: the history is saved unencrypted"
+            cp -R data/. "$O/"
+          fi
+          cd "$O"
+          git init -q -b data
+          git add -A
+          git -c user.name="gold-bot" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "data $(date -u +%FT%TZ)"
+          git push -qf "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" data
+      - name: Keep the schedule alive (GitHub pauses schedules after 60 quiet days)
+        run: |
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 3888000 ]; then
+            git -c user.name="gold-bot" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit --allow-empty -qm "keepalive"
+            git push -q origin HEAD:main
+          fi
+      - name: Publish on Cloudflare Pages (behind our own login, cf/_worker.js)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "no Cloudflare secrets yet: skipped"; exit 0; }
+          set -e
+          NEW=aurixcharteg; OLD=egypt-gold
+          API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects"
+          AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          D="$RUNNER_TEMP/cfsite"; rm -rf "$D"; cp -R site "$D"
+          cp cf/_worker.js "$D/_worker.js"    # the login: every page and file goes through it
+          npx --yes wrangler@3 pages project create $NEW --production-branch=main >/dev/null 2>&1 || true
+          # the new project uses the same user store (KV "USERS") as the old one: same accounts, subscriptions and payments
+          NS=$(curl -s -H "$AUTH" "$API/$NEW" | jq -r '.result.deployment_configs.production.kv_namespaces.USERS.namespace_id // empty')
+          if [ -z "$NS" ]; then
+            NS=$(curl -s -H "$AUTH" "$API/$OLD" | jq -r '.result.deployment_configs.production.kv_namespaces.USERS.namespace_id // empty')
+            [ -n "$NS" ] || { echo "the old project has no USERS binding"; exit 1; }
+            jq -n --arg ns "$NS" '{deployment_configs:{production:{kv_namespaces:{USERS:{namespace_id:$ns}}}}}' |
+              curl -s -f -o /dev/null -X PATCH -H "$AUTH" -H "Content-Type: application/json" --data @- "$API/$NEW"
+            echo "USERS bound to $NEW"
+          fi
+          npx --yes wrangler@3 pages deploy "$D" --project-name=$NEW --branch=main --commit-dirty=true
+          # the old link now forwards to the new one (only once the new one answers)
+          for i in 1 2 3 4 5 6; do c=$(curl -s -o /dev/null -w '%{http_code}' https://$NEW.pages.dev/login); [ "$c" = 200 ] && break; sleep 10; done
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' https://$OLD.pages.dev/login)" = 301 ]; then echo "old link already forwards"
+          elif [ "$c" = 200 ]; then
+            R="$RUNNER_TEMP/cfold"; rm -rf "$R"; mkdir -p "$R"
+            cat > "$R/_worker.js" <<'JS'
+          export default { fetch(req) { const u = new URL(req.url); return Response.redirect("https://aurixcharteg.pages.dev" + u.pathname + u.search, 301); } };
+          JS
+            echo ok > "$R/index.html"
+            npx --yes wrangler@3 pages deploy "$R" --project-name=$OLD --branch=main --commit-dirty=true
+          else echo "new link not answering yet ($c): old link left as it is"; fi
+      - name: Old GitHub Pages link -> a note that points to the new (login) link, with no data in it
+        run: |
+          mkdir -p moved
+          cat > moved/index.html <<'HTML'
+          <!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <meta name="robots" content="noindex"><meta http-equiv="refresh" content="3;url=https://aurixcharteg.pages.dev/">
+          <title>AurixChartEG</title></head><body style="background:#131722;color:#d1d4dc;font-family:sans-serif;text-align:center;padding:15vh 20px">
+          <h2>البرنامج اتنقل لينك جديد بتسجيل دخول</h2><p><a style="color:#5b8cff" href="https://aurixcharteg.pages.dev/">aurixcharteg.pages.dev</a></p></body></html>
+          HTML
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: moved
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Start the next run 10 minutes after this one began (unless one is already waiting)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          left=$(( 600 - ($(date +%s) - RUN_START) ))
+          [ "$left" -gt 0 ] && sleep "$left"
+          others=$(gh run list -R "${{ github.repository }}" --workflow update.yml --limit 20 \
+                     --json databaseId,status --jq '[.[] | select(.status != "completed" and .databaseId != ${{ github.run_id }})] | length')
+          if [ "$others" = "0" ]; then
+            gh workflow run update.yml -R "${{ github.repository }}" --ref main
+            echo "next run started"
+          else
+            echo "a run is already waiting: not starting another"
+          fi
