@@ -118,13 +118,9 @@ jobs:
             echo ok > "$R/index.html"
             npx --yes wrangler@3 pages deploy "$R" --project-name=$OLD --branch=main --commit-dirty=true
           else echo "new link not answering yet ($c): old link left as it is"; fi
-      - name: Trial reminder emails (only when the CRON_SECRET secret exists here and in Cloudflare)
+      - name: Trial reminder emails (the site sends only what is due, at most every 20 minutes)
         continue-on-error: true
-        env:
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-        run: |
-          [ -n "$CRON_SECRET" ] || { echo "no CRON_SECRET yet: skipped"; exit 0; }
-          curl -s -m 60 -X POST -H "X-Cron: $CRON_SECRET" https://aurixcharteg.pages.dev/cron/funnel; echo
+        run: curl -s -m 60 -X POST https://aurixcharteg.pages.dev/cron/funnel; echo
       - name: Old GitHub Pages link -> a note that points to the new (login) link, with no data in it
         run: |
           mkdir -p moved
