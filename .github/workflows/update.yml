@@ -190,6 +190,34 @@ jobs:
           fi
       - name: Build the site from the saved prices (no fetching)
         run: python build_static.py --no-fetch
+      - name: The accounts database (D1), made once and bound to the site as DB; never touches the other settings
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || exit 0
+          A="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"; H="Authorization: Bearer $CLOUDFLARE_API_TOKEN"; J="Content-Type: application/json"
+          SITE="$A/pages/projects/aurixcharteg"; OLD="$A/pages/projects/egypt-gold"
+          [ -z "$(curl -s -H "$H" "$SITE" | jq -r '.result.deployment_configs.production.d1_databases.DB.id // empty')" ] || { echo "::notice::database: already bound"; exit 0; }
+          r=$(curl -s -H "$H" "$A/d1/database?name=aurix")
+          [ "$(jq -r .success <<<"$r")" = true ] || { echo "::warning::database: this token can't manage D1 ($(jq -r '[.errors[]?.code]|join(",")' <<<"$r"))"; exit 0; }
+          id=$(jq -r '[.result[]?|select(.name=="aurix")][0].uuid // empty' <<<"$r")
+          if [ -z "$id" ]; then
+            r=$(curl -s -X POST -H "$H" -H "$J" -d '{"name":"aurix","primary_location_hint":"weur"}' "$A/d1/database"); id=$(jq -r '.result.uuid // empty' <<<"$r")
+            [ -n "$id" ] || { echo "::warning::database: not created ($(jq -r '[.errors[]?.code]|join(",")' <<<"$r"))"; exit 0; }
+          fi
+          # everything the project has except the database itself, to compare before and after
+          same() { curl -s -H "$H" "$1" | jq -S '.result.deployment_configs.production | del(.d1_databases)' | sha256sum; }
+          bind() { curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "$H" -H "$J" -d "$2" "$1"; }
+          # tried first on the old project, which only forwards: does adding one setting leave the rest alone?
+          bind "$OLD" '{"deployment_configs":{"production":{"env_vars":{"TRY":{"type":"plain_text","value":"1"}}}}}' >/dev/null
+          b=$(same "$OLD"); c=$(bind "$OLD" "{\"deployment_configs\":{\"production\":{\"d1_databases\":{\"DB\":{\"id\":\"$id\"}}}}}"); a=$(same "$OLD")
+          v=$(curl -s -H "$H" "$OLD" | jq -r '.result.deployment_configs.production | (.env_vars.TRY.value // "") + " " + (.d1_databases.DB.id // "")')
+          bind "$OLD" '{"deployment_configs":{"production":{"env_vars":{"TRY":null},"d1_databases":{"DB":null}}}}' >/dev/null
+          [ "$c" = 200 ] && [ "$b" = "$a" ] && [ "$v" = "1 $id" ] || { echo "::warning::database: the trial on the old project didn't go as expected ($c): site left as it is"; exit 0; }
+          b=$(same "$SITE"); c=$(bind "$SITE" "{\"deployment_configs\":{\"production\":{\"d1_databases\":{\"DB\":{\"id\":\"$id\"}}}}}"); a=$(same "$SITE")
+          [ "$b" = "$a" ] && echo "::notice::database: bound ($c), other settings unchanged" || echo "::warning::database: bound ($c) but other settings look different"
       - name: Publish on Cloudflare Pages
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
