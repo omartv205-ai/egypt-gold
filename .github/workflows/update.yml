@@ -122,6 +122,13 @@ jobs:
             echo ok > "$R/index.html"
             npx --yes wrangler@3 pages deploy "$R" --project-name=$OLD --branch=main --commit-dirty=true
           else echo "new link not answering yet ($c): old link left as it is"; fi
+      - name: Price alerts (the site notifies the accounts whose price was reached, each alert once)
+        continue-on-error: true
+        run: |
+          for i in 1 2 3 4 5; do
+            R=$(curl -s -m 60 -X POST https://aurixcharteg.pages.dev/cron/alerts); echo "$R"
+            case "$R" in *'"more":true'*) ;; *) break;; esac
+          done
       - name: Trial reminder emails (the site sends only what is due, at most every 20 minutes)
         continue-on-error: true
         run: curl -s -m 60 -X POST https://aurixcharteg.pages.dev/cron/funnel; echo
